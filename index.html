@@ -8,8 +8,31 @@
 <title>Effet multipasse background</title>
 <style>
   * { box-sizing: border-box; }
-  html, body { margin: 0; height: 100%; background: #000; overflow: hidden; }
+  html, body { margin: 0; height: 100%; background: #140d07; overflow: hidden; }
   #gl { position: fixed; inset: 0; width: 100%; height: 100%; display: block; }
+  /* Écran de chargement : peint avant la compilation des shaders, il couvre
+     le canvas noir et les premières images, puis s'efface en fondu. */
+  #loading {
+    position: fixed; inset: 0; z-index: 2; pointer-events: none;
+    display: grid; place-items: center; align-content: center; gap: 18px;
+    background: radial-gradient(120% 90% at 50% 42%, #2c1c0e 0%, #181009 48%, #0c0705 100%);
+    color: rgba(255, 236, 214, .88);
+    font: 500 15px/1.4 system-ui, -apple-system, "Segoe UI", sans-serif;
+    opacity: 1; transition: opacity .7s ease;
+  }
+  #loading.done { opacity: 0; }
+  #loading .ring {
+    width: 34px; height: 34px; border-radius: 50%;
+    border: 2px solid rgba(255, 190, 120, .22);
+    border-top-color: rgba(255, 190, 120, .95);
+    animation: loading-spin .9s linear infinite;
+  }
+  #loading p { margin: 0; letter-spacing: .02em; }
+  @keyframes loading-spin { to { transform: rotate(360deg); } }
+  @media (prefers-reduced-motion: reduce) {
+    #loading .ring { animation: none; }
+    #loading { transition: none; }
+  }
   .controls {
     position: fixed; right: 14px;
     bottom: calc(14px + max(env(safe-area-inset-bottom, 0px), var(--bottom-padding, 0px)));
@@ -32,6 +55,10 @@
 </head>
 <body>
 <canvas id="gl" aria-label="Effet visuel multipasse en plein écran"></canvas>
+<div id="loading" role="status" aria-label="Chargement de l'effet">
+  <div class="ring" aria-hidden="true"></div>
+  <p>Chargement de l'effet…</p>
+</div>
 <div class="controls">
   <button id="soundBtn" type="button">Son : démarrer</button>
   <button id="pauseBtn" type="button">Pause</button>
@@ -963,18 +990,36 @@ vec2 mainSound(int samp, float time)
   "use strict";
   var canvas = document.getElementById("gl");
   var msg = document.getElementById("msg");
-  function fail(text) { msg.textContent = text; msg.style.display = "grid"; }
-  var gl = canvas.getContext("webgl2", { antialias: false, depth: false, stencil: false, alpha: false });
-  if (!gl) { fail("WebGL2 n'est pas disponible sur cet appareil, l'effet ne peut pas démarrer."); initSound(); return; }
+  var loading = document.getElementById("loading");
+  function hideLoading(instant) {
+    if (!loading || loading.style.display === "none") return;
+    if (instant) { loading.style.display = "none"; return; }
+    loading.classList.add("done");
+    setTimeout(function () { loading.style.display = "none"; }, 800);
+  }
+  function fail(text) { hideLoading(true); msg.textContent = text; msg.style.display = "grid"; }
+
+  /* Boutons branchés tout de suite : Pause et Son répondent pendant le chargement. */
+  var paused = !!(window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches);
+  var pauseBtn = document.getElementById("pauseBtn");
+  function syncPauseLabel() { pauseBtn.textContent = paused ? "Reprendre" : "Pause"; }
+  pauseBtn.addEventListener("click", function () { paused = !paused; syncPauseLabel(); });
+  syncPauseLabel();
+  var soundStarted = false;
+  function startSoundOnce() { if (soundStarted) return; soundStarted = true; initSound(); }
+  startSoundOnce();
+
+  /* Laisser l'écran de chargement se peindre avant tout travail bloquant
+     (création du contexte, compilation des shaders, allocation des buffers). */
+  requestAnimationFrame(function () { requestAnimationFrame(initGL); });
+
+  function initGL() {
+  var gl = canvas.getContext("webgl2", { antialias: false, depth: false, stencil: false, alpha: false, powerPreference: "high-performance" });
+  if (!gl) { fail("WebGL2 n'est pas disponible sur cet appareil, l'effet ne peut pas démarrer."); return; }
   var dbgEarly = gl.getExtension("WEBGL_debug_renderer_info");
   var rendererEarly = dbgEarly ? String(gl.getParameter(dbgEarly.UNMASKED_RENDERER_WEBGL)) : "";
   if (/swiftshader|llvmpipe|software|angle \(google|microsoft basic/i.test(rendererEarly)) {
-    var pb = document.getElementById("pauseBtn");
-    pb.addEventListener("click", function () {
-      pb.textContent = pb.textContent === "Pause" ? "Reprendre" : "Pause";
-    });
     fail("Cet effet multipasse a besoin d'un vrai GPU en WebGL2. Ici le rendu est logiciel, alors je ne lance pas les shaders pour ne pas geler la page. Le son fonctionne quand même avec le bouton ci-dessous.");
-    initSound();
     return;
   }
 
@@ -1000,9 +1045,10 @@ vec2 mainSound(int samp, float time)
     gl.compileShader(sh);
     return sh;
   }
+  var sharedVs = compile(gl.VERTEX_SHADER, VERT);
   function program(passId) {
     var prog = gl.createProgram();
-    var vs = compile(gl.VERTEX_SHADER, VERT);
+    var vs = sharedVs;
     var fs = compile(gl.FRAGMENT_SHADER, HEADER + common + "\n" + src(passId) + FOOTER);
     gl.attachShader(prog, vs);
     gl.attachShader(prog, fs);
@@ -1039,8 +1085,6 @@ vec2 mainSound(int samp, float time)
         .forEach(function (n) { pr.u[n] = gl.getUniformLocation(pr.prog, n); });
     }
     programsReady = true;
-    start = performance.now(); last = start;
-    if (paused) pauseStart = start;
     return true;
   }
 
@@ -1080,9 +1124,8 @@ vec2 mainSound(int samp, float time)
   var renderer = dbg ? String(gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL)) : "";
   var softwareGL = /swiftshader|llvmpipe|software|angle \(google/i.test(renderer);
   var maxPixels = softwareGL ? 180000 : 1150000;
-  var outerScale = 1;
   function resize() {
-    var dpr = Math.min(window.devicePixelRatio || 1, 1.5) * outerScale;
+    var dpr = Math.min(window.devicePixelRatio || 1, 1.5);
     var w = Math.max(2, Math.round(canvas.clientWidth * dpr));
     var h = Math.max(2, Math.round(canvas.clientHeight * dpr));
     if (w * h > maxPixels) {
@@ -1123,22 +1166,42 @@ vec2 mainSound(int samp, float time)
     }
   }
 
-  var paused = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-  var pauseBtn = document.getElementById("pauseBtn");
-  function syncPauseLabel() { pauseBtn.textContent = paused ? "Reprendre" : "Pause"; }
-  pauseBtn.addEventListener("click", function () { paused = !paused; syncPauseLabel(); });
-  syncPauseLabel();
+  function renderFrame(time, delta, frameNo) {
+    var prev = bufA[cur], next = bufA[1 - cur];
+    runPass(passes.a, next, [prev, null, null, null], time, delta, frameNo);
+    cur = 1 - cur;
+    runPass(passes.b, bufB, [next, null, null, null], time, delta, frameNo);
+    runPass(passes.c, bufC, [bufB, null, next, null], time, delta, frameNo);
+    runPass(passes.img, null, [bufC, next, null, null], time, delta, frameNo);
+  }
 
-  var slowFrames = 0;
-  var start = performance.now(), last = start, pauseAccum = 0, pauseStart = paused ? start : 0, frame = 0, needDraw = true;
+  /* Démarrage en deux temps, résolution inchangée :
+     1. compilation asynchrone pendant que l'écran de chargement couvre le canvas ;
+     2. préchauffage : quelques images rendues à iTime = 0 derrière l'écran,
+        le temps que le GPU absorbe la première utilisation des programmes,
+        des textures et des mipmaps. iTime ne démarre qu'à la révélation,
+        donc ni saut de temps ni première image saccadée à l'écran. */
+  var start = 0, last = 0, pauseAccum = 0, pauseStart = 0, frame = 0, needDraw = true;
+  var revealed = false, warmupFrames = 0, warmupStart = 0, lastWarmup = 0;
+  function reveal(now) {
+    revealed = true;
+    start = now; last = now; frame = 1;
+    pauseAccum = 0; pauseStart = paused ? now : 0; needDraw = false;
+    hideLoading(false);
+  }
   function tick(now) {
     requestAnimationFrame(tick);
     var resized = resize();
-    if (!checkPrograms()) {
-      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-      gl.viewport(0, 0, W, H);
-      gl.clearColor(0, 0, 0, 1);
-      gl.clear(gl.COLOR_BUFFER_BIT);
+    if (!checkPrograms()) { last = now; return; }
+    if (!revealed) {
+      if (!warmupStart) { warmupStart = now; lastWarmup = now; }
+      if (resized && warmupFrames > 0) warmupFrames = 0;
+      var interval = warmupFrames ? now - lastWarmup : 0;
+      lastWarmup = now;
+      renderFrame(0, 0, 0);
+      warmupFrames++;
+      var warmed = warmupFrames >= 3 && interval > 0 && interval <= 50;
+      if (warmed || now - warmupStart >= 1800) reveal(now);
       last = now;
       return;
     }
@@ -1152,25 +1215,16 @@ vec2 mainSound(int samp, float time)
     }
     needDraw = false;
     var time = (now - start - pauseAccum - (pauseStart ? now - pauseStart : 0)) / 1000;
+    if (time < 0) time = 0;
     var rawDelta = (now - last) / 1000;
-    var delta = paused ? 0 : Math.min(rawDelta, 0.1);
-    if (!paused && frame > 5 && rawDelta > 0.05 && outerScale > 0.25) {
-      slowFrames++;
-      if (slowFrames >= 8) { slowFrames = 0; outerScale = Math.max(0.25, outerScale * 0.65); W = 0; }
-    } else { slowFrames = 0; }
+    var delta = paused ? 0 : Math.min(Math.max(rawDelta, 0), 0.1);
     last = now;
-    var prev = bufA[cur], next = bufA[1 - cur];
-    runPass(passes.a, next, [prev, null, null, null], time, delta, frame);
-    cur = 1 - cur;
-    runPass(passes.b, bufB, [next, null, null, null], time, delta, frame);
-    runPass(passes.c, bufC, [bufB, null, next, null], time, delta, frame);
-    runPass(passes.img, null, [bufC, next, null, null], time, delta, frame);
+    renderFrame(time, delta, frame);
     frame++;
   }
   resize();
   requestAnimationFrame(tick);
-
-  initSound();
+  }
 
   /* ---- Passe Sound : mainSound porté en JS, joué par un AudioWorklet ---- */
   function initSound() {
